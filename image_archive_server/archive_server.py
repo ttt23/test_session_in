@@ -2,9 +2,9 @@
 """Standalone HTTP Image Archive Server cho ESP32-S3 OV7670 Dual-POST.
 
 Chuc nang:
-  - Nhan anh JPEG tu ESP32 qua POST /archive?seq=...&card_id=...&sent_at=...
+  - Nhan anh JPEG tu ESP32 qua POST /archive?seq=...&dir=...&card_id=...&sent_at=...
   - Luu anh vao thu muc saved_images/ voi ten de doi chieu Serial Monitor:
-      YYYYMMDD_HHMMSS_seq0001_CARD001.jpg
+      YYYYMMDD_HHMMSS_seq0001_IN_CARD001.jpg (hoac bo dir neu khong truyen)
   - Tra JSON {"saved": true, "filename": "...", "size": ..., "jpeg_valid": ...}
   - Cung cap GET /health de kiem tra nhanh server.
 
@@ -86,12 +86,14 @@ class ArchiveState:
         card_id_raw: str,
         sent_at_raw: str,
         client_ip: str,
+        direction_raw: str = "",
     ) -> dict[str, Any]:
         now = datetime.now()
         received_at = now.strftime("%Y-%m-%d %H:%M:%S")
         stamp = now.strftime("%Y%m%d_%H%M%S")
 
         card_token = sanitize_token(card_id_raw, "CARD")
+        dir_token = sanitize_token(direction_raw, "", 8).upper()
         try:
             seq_num = int(seq_raw)
             seq_token = f"seq{seq_num:04d}"
@@ -99,7 +101,10 @@ class ArchiveState:
             seq_token = f"seq_{sanitize_token(seq_raw, '0000', 12)}"
 
         jpeg_valid = is_valid_jpeg_bytes(image_bytes)
-        base_name = f"{stamp}_{seq_token}_{card_token}"
+        if dir_token:
+            base_name = f"{stamp}_{seq_token}_{dir_token}_{card_token}"
+        else:
+            base_name = f"{stamp}_{seq_token}_{card_token}"
 
         with self._lock:
             candidate = self.output_dir / f"{base_name}.jpg"
@@ -113,7 +118,8 @@ class ArchiveState:
 
         print(
             f"[{received_at}] RECV from {client_ip} | seq={seq_raw or 'N/A'} "
-            f"card_id={card_id_raw or 'N/A'} sent_at={sent_at_raw or 'N/A'} | "
+            f"dir={direction_raw or 'N/A'} card_id={card_id_raw or 'N/A'} "
+            f"sent_at={sent_at_raw or 'N/A'} | "
             f"{len(image_bytes)} bytes (jpeg_valid={jpeg_valid}) -> {candidate} "
             f"[total={total_saved}]",
             flush=True,
@@ -208,6 +214,7 @@ def make_handler(state: ArchiveState) -> type[BaseHTTPRequestHandler]:
 
             params = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
             seq_raw = params.get("seq", [""])[0]
+            dir_raw = params.get("dir", [""])[0]
             card_id_raw = params.get("card_id", ["CARD"])[0]
             sent_at_raw = params.get("sent_at", [""])[0]
             client_ip = self.client_address[0] if self.client_address else "unknown"
@@ -218,6 +225,7 @@ def make_handler(state: ArchiveState) -> type[BaseHTTPRequestHandler]:
                 card_id_raw=card_id_raw,
                 sent_at_raw=sent_at_raw,
                 client_ip=client_ip,
+                direction_raw=dir_raw,
             )
             self._send_json(HTTPStatus.OK, result)
 
