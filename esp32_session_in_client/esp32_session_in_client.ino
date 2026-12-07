@@ -1,15 +1,18 @@
 // ============================================================================
 // esp32_session_in_client.ino
-// ESP32-S3 N16R8 + OV7670 + 2x RFID RC522 (IN/OUT) + 3x HC-SR04 + Active Buzzer (2 Task tren Core 1):
+// ESP32-S3 N16R8 + OV7670 + 2x RFID RC522 (IN/OUT) + 3x HC-SR04 + Active Buzzer + Servo (3 Tasks):
 //   - Task 2 (spotTask, Core 1, Priority 2): Quet tuan tu 3 cam bien sieu am
-//       A1, A2, A3 -> cap nhat trang thai va bien toan cuc `count`.
+//       A1, A2, A3 -> cap nhat trang thai, bien `new_count` va danh dau co dirty de dong bo
+//       (KHONG thay doi bien `count`, chi cam bien quet va gui len Backend).
+//   - Task 3 (spotSyncTask, Core 0, Priority 1): Gui bat dong bo trang thai vi tri do
+//       len Backend (:5000/spots/{id}/in | /out) bang co dirtyMask, tu retry sau 2s.
 //   - Task 1 (gateTask, Core 1, Priority 1): Nhan tin hieu tu Serial hoac 2 dau doc RC522:
 //       + Cong VAO (SDA = GPIO 47): kiem tra `count > 0` moi chup OV7670 & Dual-POST
 //         len Archive Server (:8090/archive) va Backend (:5000/sessions/in)
-//         -> neu SUCCESS: `count--; count = min(new_count, count)` + 2 bip ngan.
+//         -> neu SUCCESS: `if (count > 0) count--` + 2 bip ngan.
 //       + Cong RA  (SDA = GPIO 3): chup OV7670 & Dual-POST len Archive Server
 //         va Backend (:5000/sessions/out) (khong chan khi count == 0)
-//         -> neu SUCCESS: `count = min(new_count, count + 1)` + 3 bip ngan.
+//         -> neu SUCCESS: `if (count < NUM_SPOTS) count++` + 3 bip ngan.
 //   - Active Buzzer 2 chan (GPIO 46, non-blocking qua esp_timer):
 //       1 bip ngan (khoi dong / nhan the), 2 bip ngan (VAO SUCCESS),
 //       3 bip ngan (RA SUCCESS), 1 bip dai (het cho / loi).
@@ -24,6 +27,8 @@
 //   <card_id> / s    : giu tuong thich -> gia lap quet cong VAO (/sessions/in)
 //   spots / detail   : xem chi tiet trang thai va khoang cach (cm) 3 cam bien
 //   sync count       : dong bo lai count = new_count (dung khi test khong cho xe do)
+//   sync spots       : day lai trang thai A1..A3 len Backend (/spots/{id}/in|out)
+//   spotsync on/off  : bat/tat tu dong dong bo trang thai vi tri do len Backend
 //   buzzer on/off    : bat/tat am bao Buzzer
 //   buzzer test [1..4]: test Buzzer (1=nhan the, 2=VAO OK, 3=RA OK, 4=tu choi/loi)
 //   auto <giay>      : bat/tat tu dong gui cong VAO moi N giay (0 = tat)
@@ -63,6 +68,13 @@ const char *BACKEND_HOST = "192.168.1.97";
 constexpr uint16_t BACKEND_PORT = 5000; 
 const char *BACKEND_PATH_IN  = "/sessions/in";
 const char *BACKEND_PATH_OUT = "/sessions/out";
+
+// Dong bo trang thai tung o do (A1..A3) len Backend (POST /spots/{id}/in | /out)
+constexpr bool SPOT_SYNC_ENABLED_DEFAULT = true;
+const char *BACKEND_SPOT_PATH_PREFIX = "/spots/";
+constexpr uint32_t HTTP_SPOT_CONNECT_TIMEOUT_MS = 3000;
+constexpr uint32_t HTTP_SPOT_RESPONSE_TIMEOUT_MS = 5000;
+constexpr uint32_t SPOT_SYNC_RETRY_INTERVAL_MS = 2000;
 
 enum class GateDirection : uint8_t {
   In = 0,
@@ -190,8 +202,8 @@ static RC522Manager g_rfidManager(RC522_INTER_READER_DELAY_MS, RC522_MULTIPLEX_A
 static HCSR04Spot g_spots[NUM_SPOTS];
 static HCSR04SpotManager g_spotManager(SPOT_SCAN_INTERVAL_MS);
 
-// Bien toan cuc chung duoc Task 1 (Gate) & Task 2 (HC-SR04) doc/cap nhat qua g_stateMutex
-static int count = 0;
+// Bien toan cuc chung duoc GateTask, SpotTask & SpotSyncTask doc/cap nhat qua g_stateMutex
+static int count = static_cast<int>(NUM_SPOTS);
 static int new_count = 0;
 static HCSR04SpotState g_spotStates[NUM_SPOTS] = {
     HCSR04SpotState::Unknown,
@@ -199,9 +211,14 @@ static HCSR04SpotState g_spotStates[NUM_SPOTS] = {
     HCSR04SpotState::Unknown,
 };
 static float g_spotDistancesCm[NUM_SPOTS] = {-1.0f, -1.0f, -1.0f};
+static uint16_t g_spotDirtyMask = 0;
+static bool g_spotSyncEnabled = SPOT_SYNC_ENABLED_DEFAULT;
+static uint32_t g_spotSyncOkCount = 0;
+static uint32_t g_spotSyncFailCount = 0;
 
 static TaskHandle_t g_gateTaskHandle = nullptr;
 static TaskHandle_t g_spotTaskHandle = nullptr;
+static TaskHandle_t g_spotSyncTaskHandle = nullptr;
 
 static String g_cardId = "CARD001";
 static uint32_t g_sendSeq = 0;
@@ -1133,9 +1150,10 @@ static void processGateRequest(const String &cardId, GateDirection dir, const ch
         if (count > 0) {
           count--;
         }
-        count = min(new_count, count);
       } else {
-        count = min(new_count, count + 1);
+        if (count < static_cast<int>(NUM_SPOTS)) {
+          count++;
+        }
       }
       updatedCount = count;
       latestNewCount = new_count;
@@ -1145,9 +1163,10 @@ static void processGateRequest(const String &cardId, GateDirection dir, const ch
         if (count > 0) {
           count--;
         }
-        count = min(new_count, count);
       } else {
-        count = min(new_count, count + 1);
+        if (count < static_cast<int>(NUM_SPOTS)) {
+          count++;
+        }
       }
       updatedCount = count;
       latestNewCount = new_count;
@@ -1175,7 +1194,58 @@ static void processGateRequest(const String &cardId, GateDirection dir, const ch
 }
 
 // ============================================================================
-// 6. TASK 1 (GATE: RFID + SERIAL + CAMERA) & TASK 2 (HC-SR04) TREN CORE 1
+// 5B. DONG BO TRANG THAI VI TRI DO LEN BACKEND (/spots/{id}/in | /out)
+// ============================================================================
+static bool postSpotStateToBackend(const char *spotId, HCSR04SpotState state) {
+  if (spotId == nullptr ||
+      (state != HCSR04SpotState::Occupied && state != HCSR04SpotState::Empty)) {
+    return false;
+  }
+
+  const char *suffix = (state == HCSR04SpotState::Occupied) ? "/in" : "/out";
+  const String url = String("http://") + BACKEND_HOST + ":" + BACKEND_PORT +
+                     BACKEND_SPOT_PATH_PREFIX + spotId + suffix;
+
+  HTTPClient http;
+  http.setConnectTimeout(HTTP_SPOT_CONNECT_TIMEOUT_MS);
+  http.setTimeout(HTTP_SPOT_RESPONSE_TIMEOUT_MS);
+  http.setReuse(false);
+  if (!http.begin(url)) {
+    LOG("SYNC", "LOI: http.begin() that bai cho %s", url.c_str());
+    return false;
+  }
+
+  http.addHeader("Connection", "close");
+
+  const uint32_t t0 = millis();
+  const int status = http.POST(String(""));
+  const uint32_t elapsedMs = millis() - t0;
+
+  if (status < 0) {
+    LOG("SYNC", "LOI ket noi POST %s (%d: %s) -> thu lai sau %lu ms",
+        url.c_str(),
+        status,
+        HTTPClient::errorToString(status).c_str(),
+        static_cast<unsigned long>(SPOT_SYNC_RETRY_INTERVAL_MS));
+    http.end();
+    return false;
+  }
+
+  const String body = http.getString();
+  http.end();
+
+  const String code = jsonStringField(body, "code");
+  const bool ok = (status == 200 && code == "SUCCESS");
+  LOG("SYNC", "POST %s -> HTTP %d (%s, %lu ms)",
+      url.c_str(),
+      status,
+      code.length() > 0 ? code.c_str() : "NO_CODE",
+      static_cast<unsigned long>(elapsedMs));
+  return ok;
+}
+
+// ============================================================================
+// 6. TASK 1 (GATE) & TASK 2 (HC-SR04) TREN CORE 1, TASK 3 (SPOTSYNC) TREN CORE 0
 // ============================================================================
 static void handleRfid() {
   RC522Reader *active = g_rfidManager.update();
@@ -1225,6 +1295,8 @@ static void printHelp() {
   LOG("HELP", "  <card_id> / s  : gia lap quet cong VAO voi card_id moi / hien tai (%s)", g_cardId.c_str());
   LOG("HELP", "  spots / detail : xem trang thai va khoang cach (cm) 3 cam bien HC-SR04");
   LOG("HELP", "  sync count     : dong bo lai count = new_count");
+  LOG("HELP", "  sync spots     : day lai trang thai A1..A3 len Backend (/spots/{id}/in|out)");
+  LOG("HELP", "  spotsync on/off: bat/tat tu dong dong bo trang thai vi tri do len Backend");
   LOG("HELP", "  buzzer on/off  : bat/tat am bao Buzzer (GPIO %d)", BUZZER_PIN);
   LOG("HELP", "  buzzer test [n]: test Buzzer (1=nhan the, 2=VAO OK, 3=RA OK, 4=tu choi/loi)");
   LOG("HELP", "  auto <giay>    : tu dong gui cong VAO moi N giay (0 = tat)");
@@ -1239,9 +1311,10 @@ static void printHelp() {
   LOG("HELP", "  servo time <s> : doi thoi gian giu thanh chan mo (1..60 giay)");
   LOG("HELP", "  status         : xem trang thai Wi-Fi / NTP / Camera / 2x RC522 / HC-SR04");
   LOG("HELP", "  init           : khoi tao lai camera");
-  LOG("HELP", "Backend IN : http://%s:%u%s?card_id=...", BACKEND_HOST, BACKEND_PORT, BACKEND_PATH_IN);
-  LOG("HELP", "Backend OUT: http://%s:%u%s?card_id=...", BACKEND_HOST, BACKEND_PORT, BACKEND_PATH_OUT);
-  LOG("HELP", "Archive    : http://%s:%u%s", ARCHIVE_HOST, ARCHIVE_PORT, ARCHIVE_PATH);
+  LOG("HELP", "Backend IN  : http://%s:%u%s?card_id=...", BACKEND_HOST, BACKEND_PORT, BACKEND_PATH_IN);
+  LOG("HELP", "Backend OUT : http://%s:%u%s?card_id=...", BACKEND_HOST, BACKEND_PORT, BACKEND_PATH_OUT);
+  LOG("HELP", "Backend SPOT: http://%s:%u/spots/{A1..A3}/in|out", BACKEND_HOST, BACKEND_PORT);
+  LOG("HELP", "Archive     : http://%s:%u%s", ARCHIVE_HOST, ARCHIVE_PORT, ARCHIVE_PATH);
 }
 
 static void printStatus() {
@@ -1252,6 +1325,23 @@ static void printStatus() {
   int curCount = 0;
   int curNewCount = 0;
   readSpotSnapshot(spotSummary, curCount, curNewCount);
+
+  bool syncEnabled = SPOT_SYNC_ENABLED_DEFAULT;
+  uint16_t pendingMask = 0;
+  uint32_t okCnt = 0;
+  uint32_t failCnt = 0;
+  if (g_stateMutex != nullptr && xSemaphoreTake(g_stateMutex, portMAX_DELAY) == pdTRUE) {
+    syncEnabled = g_spotSyncEnabled;
+    pendingMask = g_spotDirtyMask;
+    okCnt = g_spotSyncOkCount;
+    failCnt = g_spotSyncFailCount;
+    xSemaphoreGive(g_stateMutex);
+  } else {
+    syncEnabled = g_spotSyncEnabled;
+    pendingMask = g_spotDirtyMask;
+    okCnt = g_spotSyncOkCount;
+    failCnt = g_spotSyncFailCount;
+  }
 
   LOG("STAT", "WiFi=%s (%s, RSSI %d dBm) | NTP=%s (%s)",
       WiFi.status() == WL_CONNECTED ? "OK" : "DOWN",
@@ -1289,6 +1379,11 @@ static void printStatus() {
       static_cast<unsigned long>(rfOut.recoveryCount));
   LOG("STAT", "Spots: %s | count=%d (new_count=%d)",
       spotSummary.c_str(), curCount, curNewCount);
+  LOG("STAT", "SpotSync=%s (ok=%lu fail=%lu pending=0x%X)",
+      syncEnabled ? "ON" : "OFF",
+      static_cast<unsigned long>(okCnt),
+      static_cast<unsigned long>(failCnt),
+      static_cast<unsigned>(pendingMask));
   LOG("STAT", "FreeHeap=%u bytes | FreePSRAM=%u bytes | Buzzer=%s (GPIO %d)",
       static_cast<unsigned>(ESP.getFreeHeap()),
       static_cast<unsigned>(ESP.getFreePsram()),
@@ -1344,6 +1439,43 @@ static void handleSerial() {
         syncedCount = count;
       }
       LOG("CMD ", "Dong bo count = new_count (%d)", syncedCount);
+    } else if (cmd.equalsIgnoreCase("sync spots")) {
+      uint16_t pendingMask = 0;
+      if (g_stateMutex != nullptr && xSemaphoreTake(g_stateMutex, portMAX_DELAY) == pdTRUE) {
+        for (size_t i = 0; i < NUM_SPOTS; ++i) {
+          if (g_spotStates[i] != HCSR04SpotState::Unknown) {
+            g_spotDirtyMask |= static_cast<uint16_t>(1U << i);
+          }
+        }
+        pendingMask = g_spotDirtyMask;
+        xSemaphoreGive(g_stateMutex);
+      }
+      LOG("CMD ", "Da danh dau dong bo lai vi tri do (pending=0x%X)",
+          static_cast<unsigned>(pendingMask));
+    } else if (cmd.equalsIgnoreCase("spotsync on")) {
+      uint16_t pendingMask = 0;
+      if (g_stateMutex != nullptr && xSemaphoreTake(g_stateMutex, portMAX_DELAY) == pdTRUE) {
+        g_spotSyncEnabled = true;
+        for (size_t i = 0; i < NUM_SPOTS; ++i) {
+          if (g_spotStates[i] != HCSR04SpotState::Unknown) {
+            g_spotDirtyMask |= static_cast<uint16_t>(1U << i);
+          }
+        }
+        pendingMask = g_spotDirtyMask;
+        xSemaphoreGive(g_stateMutex);
+      } else {
+        g_spotSyncEnabled = true;
+      }
+      LOG("CMD ", "SpotSync Backend: ON (pending=0x%X)",
+          static_cast<unsigned>(pendingMask));
+    } else if (cmd.equalsIgnoreCase("spotsync off")) {
+      if (g_stateMutex != nullptr && xSemaphoreTake(g_stateMutex, portMAX_DELAY) == pdTRUE) {
+        g_spotSyncEnabled = false;
+        xSemaphoreGive(g_stateMutex);
+      } else {
+        g_spotSyncEnabled = false;
+      }
+      LOG("CMD ", "SpotSync Backend: OFF");
     } else if (cmd.equalsIgnoreCase("init")) {
       LOG("CMD ", "Reinit camera -> %s", ov7670ErrorToString(g_camera.reinit(3, 300)));
     } else if (cmd.equalsIgnoreCase("rfid init")) {
@@ -1461,17 +1593,15 @@ static void spotTask(void * /*arg*/) {
       new_count = measuredFree;
 
       if (changed != nullptr) {
-        const HCSR04SpotState oldSt = changed->getPreviousState();
-        const HCSR04SpotState newSt = changed->getState();
-        if ((oldSt == HCSR04SpotState::Unknown && newSt == HCSR04SpotState::Empty) ||
-            (oldSt == HCSR04SpotState::Occupied && newSt == HCSR04SpotState::Empty)) {
-          count = min(new_count, count + 1);
-        } else {
-          count = min(new_count, count);
+        for (size_t i = 0; i < NUM_SPOTS; ++i) {
+          if (&g_spots[i] == changed) {
+            g_spotDirtyMask |= static_cast<uint16_t>(1U << i);
+            break;
+          }
         }
+        // Cam bien sieu am chi quet trang thai o do va dong bo len Backend,
+        // KHONG thay doi bien `count` (chi cap nhat tai 2 cong VAO/RA).
         shouldLog = true;
-      } else {
-        count = min(new_count, count);
       }
 
       curCount = count;
@@ -1486,6 +1616,82 @@ static void spotTask(void * /*arg*/) {
     }
 
     vTaskDelay(pdMS_TO_TICKS(20));
+  }
+}
+
+static void spotSyncTask(void * /*arg*/) {
+  bool waitingRetry = false;
+  uint32_t lastFailMs = 0;
+
+  while (true) {
+    bool syncEnabled = false;
+    uint16_t pendingMask = 0;
+    HCSR04SpotState snapshotStates[NUM_SPOTS] = {};
+
+    if (g_stateMutex != nullptr && xSemaphoreTake(g_stateMutex, portMAX_DELAY) == pdTRUE) {
+      syncEnabled = g_spotSyncEnabled;
+      pendingMask = g_spotDirtyMask;
+      for (size_t i = 0; i < NUM_SPOTS; ++i) {
+        snapshotStates[i] = g_spotStates[i];
+      }
+      xSemaphoreGive(g_stateMutex);
+    }
+
+    if (!syncEnabled || pendingMask == 0) {
+      waitingRetry = false;
+      vTaskDelay(pdMS_TO_TICKS(50));
+      continue;
+    }
+
+    if (waitingRetry &&
+        static_cast<uint32_t>(millis() - lastFailMs) < SPOT_SYNC_RETRY_INTERVAL_MS) {
+      vTaskDelay(pdMS_TO_TICKS(50));
+      continue;
+    }
+
+    // Chi kiem tra ket noi Wi-Fi hien tai, KHONG goi WiFi.begin/disconnect de tranh
+    // xung dot voi ensureWiFi() trong gateTask tren Core 1.
+    if (WiFi.status() != WL_CONNECTED) {
+      waitingRetry = true;
+      lastFailMs = millis();
+      vTaskDelay(pdMS_TO_TICKS(50));
+      continue;
+    }
+
+    bool anyFailed = false;
+    for (size_t i = 0; i < NUM_SPOTS; ++i) {
+      const uint16_t bit = static_cast<uint16_t>(1U << i);
+      if ((pendingMask & bit) == 0 || snapshotStates[i] == HCSR04SpotState::Unknown) {
+        continue;
+      }
+
+      if (postSpotStateToBackend(SPOT_MAPS[i].id, snapshotStates[i])) {
+        if (g_stateMutex != nullptr && xSemaphoreTake(g_stateMutex, portMAX_DELAY) == pdTRUE) {
+          ++g_spotSyncOkCount;
+          // Chi xoa bit neu trang thai hien tai van khop trang thai vua gui thanh cong
+          if (g_spotStates[i] == snapshotStates[i]) {
+            g_spotDirtyMask &= static_cast<uint16_t>(~bit);
+          }
+          xSemaphoreGive(g_stateMutex);
+        }
+      } else {
+        if (g_stateMutex != nullptr && xSemaphoreTake(g_stateMutex, portMAX_DELAY) == pdTRUE) {
+          ++g_spotSyncFailCount;
+          xSemaphoreGive(g_stateMutex);
+        }
+        anyFailed = true;
+        break;
+      }
+    }
+
+    if (anyFailed) {
+      waitingRetry = true;
+      lastFailMs = millis();
+    } else {
+      waitingRetry = false;
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(50));
   }
 }
 
@@ -1509,7 +1715,7 @@ void setup() {
   Serial.begin(115200);
   delay(800);
   Serial.println();
-  LOG("SYS ", "=== ESP32-S3 OV7670 + RC522 + HCSR04 + Buzzer (2 Tasks on Core 1) ===");
+  LOG("SYS ", "=== ESP32-S3 OV7670 + 2x RC522 + HCSR04 + Buzzer + Servo (3 Tasks: Core 1 Spot+Gate, Core 0 SpotSync) ===");
 
   g_serialMutex = xSemaphoreCreateMutex();
   g_stateMutex = xSemaphoreCreateMutex();
@@ -1527,6 +1733,7 @@ void setup() {
 
   WiFi.onEvent(onWiFiEvent);
   WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
   WiFi.setSleep(false);
   if (ensureWiFi(20000)) {
     syncTimeNtp(3000);
@@ -1558,6 +1765,9 @@ void setup() {
   readSpotSnapshot(initSummary, initCount, initNewCount);
   LOG("SPOT", "Trang thai ban dau: %s | count=%d (new_count=%d)",
       initSummary.c_str(), initCount, initNewCount);
+
+  // Khoi chay Task 3 (dong bo trang thai A1..A3 len Backend) tren Core 0
+  xTaskCreatePinnedToCore(spotSyncTask, "SpotSyncTask", 6144, nullptr, 1, &g_spotSyncTaskHandle, 0);
 
   // Khoi chay Task 1 (RC522 + Serial + Camera + Dual-POST) tren Core 1
   xTaskCreatePinnedToCore(gateTask, "GateTask", 8192, nullptr, 1, &g_gateTaskHandle, 1);

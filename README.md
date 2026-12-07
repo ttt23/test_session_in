@@ -1,10 +1,11 @@
 # Test Dual-POST OV7670 + 2× RC522 (Vào/Ra) + 3× HC-SR04 + Active Buzzer -> `/sessions/in`, `/sessions/out` & Archive Server
 
-Thư mục này chạy hệ thống cổng bãi đỗ xe 2 chiều (Vào & Ra) trên **ESP32-S3 N16R8** gồm **2 Task trên Core 1**:
-- **Task 2 (`spotTask`, Core 1, Priority 2)**: Quét tuần tự 3 cảm biến siêu âm **HC-SR04 (`A1`, `A2`, `A3`)** và cập nhật biến toàn cục `count` / `new_count` được bảo vệ bằng Mutex.
+Thư mục này chạy hệ thống cổng bãi đỗ xe 2 chiều (Vào & Ra) trên **ESP32-S3 N16R8** gồm **3 Task (Core 1 ngoại vi + Core 0 đồng bộ mạng)**:
+- **Task 2 (`spotTask`, Core 1, Priority 2)**: Quét tuần tự 3 cảm biến siêu âm **HC-SR04 (`A1`, `A2`, `A3`)**, cập nhật `new_count` và bật bit tương ứng trong `g_spotDirtyMask` (qua `g_stateMutex`) mỗi khi có ô đổi trạng thái (không thay đổi biến `count`).
+- **Task 3 (`spotSyncTask`, Core 0, Priority 1)**: Đọc `g_spotDirtyMask` và đẩy trạng thái ô bất đồng bộ lên Backend (`POST /spots/{id}/in` khi có xe, `POST /spots/{id}/out` khi trống), tự gộp trạng thái mới nhất và tự retry mỗi `2 giây` khi mất mạng/Backend chưa sẵn sàng.
 - **Task 1 (`gateTask`, Core 1, Priority 1)**: Lắng nghe **Serial** và **2 đầu đọc RC522 (`IN` ở `SDA=47`, `OUT` ở `SDA=3`)**:
-  - **Cổng VÀO (`SDA = GPIO 47`)**: Log tình hình vị trí (`A1: free, A2: occupied, A3: free`), kiểm tra `count > 0` rồi mới chụp **OV7670** và gửi **Dual-POST** (`:8090/archive` + `:5000/sessions/in`). Khi Backend trả `SUCCESS`, `Task 1` trừ `count` (`count--; count = min(new_count, count)`).
-  - **Cổng RA (`SDA = GPIO 3`)**: Chụp **OV7670** và gửi **Dual-POST** (`:8090/archive` + `:5000/sessions/out`) **không chặn khi `count == 0`** (xe vẫn ra được khi bãi đầy). Khi Backend trả `SUCCESS`, `Task 1` cập nhật `count = min(new_count, count + 1)`.
+  - **Cổng VÀO (`SDA = GPIO 47`)**: Log tình hình vị trí (`A1: free, A2: occupied, A3: free`), kiểm tra `count > 0` rồi mới chụp **OV7670** và gửi **Dual-POST** (`:8090/archive` + `:5000/sessions/in`). Khi Backend trả `SUCCESS`, `Task 1` trừ `count` (`if (count > 0) count--;`).
+  - **Cổng RA (`SDA = GPIO 3`)**: Chụp **OV7670** và gửi **Dual-POST** (`:8090/archive` + `:5000/sessions/out`) **không chặn khi `count == 0`** (xe vẫn ra được khi bãi đầy). Khi Backend trả `SUCCESS`, `Task 1` tăng `count` (`if (count < NUM_SPOTS) count++;`).
 - **Active Buzzer 2 chân (`GPIO 46`, non-blocking qua `esp_timer`)**: Phát âm báo phân biệt rõ từng trạng thái (khởi động xong, nhận tín hiệu thẻ, xe vào `SUCCESS` = 2 bíp ngắn, xe ra `SUCCESS` = 3 bíp ngắn, hoặc hết chỗ / lỗi = 1 bíp dài).
 - **Servo thanh chắn (`GPIO 40`, nguồn ngoài `5V`, non-blocking qua `esp_timer`)**: Khi Backend trả `SUCCESS` cho xe vào **hoặc** xe ra, thanh chắn mở `90°`, giữ mở `5 giây` rồi tự động đóng về `0°` (sau đó ngắt xung PWM để servo không rung/nóng). Quẹt tiếp khi đang mở sẽ gia hạn thêm thời gian giữ.
 
@@ -75,15 +76,15 @@ Thông số chỉnh nhanh ở đầu file `.ino`: `SERVO_CLOSED_ANGLE = 0`, `SER
 
 ## 2. Logic cập nhật biến toàn cục `count`
 
-- `new_count`: tổng số ô đang đo được trạng thái `Empty` (`free`) từ 3 cảm biến HC-SR04.
-- `count`: số vị trí trống khả dụng (tính cả xe vừa được cho qua cổng nhưng chưa chạy vào tới ô đỗ):
+- `new_count`: tổng số ô đang đo được trạng thái `Empty` (`free`) từ 3 cảm biến HC-SR04 (dùng để tham khảo/hiển thị và lệnh `sync count`).
+- `count`: số vị trí trống khả dụng do **2 ngõ vào/ra** quản lý độc lập:
+  - **Khi khởi động**: mặc định `count = NUM_SPOTS` (`3`), không phụ thuộc cảm biến siêu âm.
   - **Khi Task 1 cho xe VÀO (`Backend /sessions/in` trả `SUCCESS`)**:
-    `if (count > 0) count--; count = min(new_count, count);`
+    `if (count > 0) count--;`
   - **Khi Task 1 cho xe RA (`Backend /sessions/out` trả `SUCCESS`)**:
-    `count = min(new_count, count + 1);`
+    `if (count < NUM_SPOTS) count++;`
   - **Khi Task 2 quét HC-SR04**:
-    - Ô chuyển `free -> occupied` hoặc giữ nguyên: `count = min(new_count, count);`
-    - Ô chuyển `occupied -> free` (xe rời bãi) hoặc `unknown -> free` (khởi động): `count = min(new_count, count + 1);`
+    - Chỉ cập nhật `g_spotStates`, `new_count` và bật bit `g_spotDirtyMask` để `spotSyncTask` đồng bộ lên Backend (`POST /spots/{id}/in` hoặc `/out`); **không thay đổi `count`**.
 - Nếu `count <= 0` khi quẹt ở **cổng VÀO (`SDA = 47`)** hoặc gửi lệnh vào từ Serial, **Task 1 chỉ log tình hình vị trí và thông báo hết chỗ**, không chụp ảnh và không gửi request lên server. Riêng **cổng RA (`SDA = 3`)** luôn hoạt động bình thường kể cả khi `count == 0`.
 
 ---
@@ -111,6 +112,8 @@ Kiểm tra nhanh server đang sống:
 | `<card_id>` / `s` | Giữ tương thích: kiểm tra `count > 0` rồi chụp gửi cổng VÀO (`/sessions/in`) |
 | `spots` / `detail` / `d` | Xem trạng thái, `count`/`new_count` và khoảng cách (`cm`) 3 cảm biến |
 | `sync count` | Đồng bộ lại `count = new_count` (hữu ích khi test quét thẻ giả không cho xe đỗ thật) |
+| `sync spots` | Đẩy lại toàn bộ trạng thái các ô `A1..A3` lên Backend (`POST /spots/{id}/in\|out`) |
+| `spotsync on` / `spotsync off` | Bật/tắt tự động đồng bộ trạng thái vị trí đỗ lên Backend |
 | `buzzer on` / `buzzer off` | Bật/tắt âm báo Active Buzzer (`GPIO 46`) |
 | `buzzer test [1..4]` | Test nhịp còi Buzzer (`1`=nhận thẻ, `2`=VAO `SUCCESS` 2 bíp, `3`=RA `SUCCESS` 3 bíp, `4`=hết chỗ/lỗi) |
 | `auto <giay>` | Tự động kiểm tra & gửi cổng VÀO mỗi `N` giây (`auto 0` để tắt) |
